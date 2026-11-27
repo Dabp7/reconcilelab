@@ -1,0 +1,42 @@
+services:
+  db:
+    image: postgres:17.12-alpine
+    environment:
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: demo
+      POSTGRES_DB: reconcilelab
+    ports: ["127.0.0.1:55432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U demo -d reconcilelab"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  provider:
+    build: {context: ., target: provider}
+    environment:
+      ConnectionStrings__ProviderDatabase: Host=db;Database=reconcile_provider;Username=demo;Password=demo
+    ports: ["127.0.0.1:5081:8080"]
+    depends_on:
+      db: {condition: service_healthy}
+  api:
+    build: {context: ., target: api}
+    environment:
+      ConnectionStrings__Database: Host=db;Database=reconcilelab;Username=demo;Password=demo
+      Provider__BaseUrl: http://provider:8080
+    ports: ["127.0.0.1:5080:8080"]
+    depends_on:
+      db: {condition: service_healthy}
+  worker:
+    build: {context: ., target: worker}
+    environment:
+      ConnectionStrings__Database: Host=db;Database=reconcilelab;Username=demo;Password=demo
+      Provider__BaseUrl: http://provider:8080
+      Worker__LeaseSeconds: 30
+      Worker__MaxAttempts: 8
+    depends_on: [api, provider]
+    restart: on-failure
+volumes:
+  pgdata:

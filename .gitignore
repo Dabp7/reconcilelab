@@ -1,0 +1,10 @@
+**/bin/
+**/obj/
+**/node_modules/
+apps/web/dist/
+**/wwwroot/assets/
+.env
+*.user
+TestResults/
+.local/
+**/*.tsbuildinfo

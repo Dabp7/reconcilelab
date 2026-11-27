@@ -1,0 +1,69 @@
+name: Verify ReconcileLab
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17.12-alpine
+        env:
+          POSTGRES_DB: reconcilelab
+          POSTGRES_USER: demo
+          POSTGRES_PASSWORD: demo
+        ports: ['55432:5432']
+        options: --health-cmd "pg_isready -U demo" --health-interval 2s --health-timeout 3s --health-retries 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-dotnet@v5
+        with: {dotnet-version: '10.0.x'}
+      - uses: actions/setup-node@v6
+        with: {node-version: '24', cache: npm, cache-dependency-path: apps/web/package-lock.json}
+      - run: dotnet restore
+      - run: dotnet build --no-restore
+      - run: dotnet format --verify-no-changes --no-restore
+      - run: dotnet test --no-build --filter 'Category!=Integration'
+      - run: npm --prefix apps/web ci && npm --prefix apps/web run build
+      - name: Real PostgreSQL, independent provider and two workers
+        shell: bash
+        env:
+          PGPASSWORD: demo
+        run: |
+          psql -h localhost -p 55432 -U demo -d postgres -c 'CREATE DATABASE reconcile_provider;'
+          dotnet src/ReconcileLab.Api/bin/Debug/net10.0/ReconcileLab.Api.dll --migrate --migrate-only
+          dotnet src/ProviderSimulator/bin/Debug/net10.0/ProviderSimulator.dll --migrate --migrate-only
+          dotnet src/ReconcileLab.Api/bin/Debug/net10.0/ReconcileLab.Api.dll --urls http://127.0.0.1:5080 > /tmp/api.log 2>&1 &
+          dotnet src/ProviderSimulator/bin/Debug/net10.0/ProviderSimulator.dll --urls http://127.0.0.1:5081 > /tmp/provider.log 2>&1 &
+          dotnet src/ReconcileLab.Worker/bin/Debug/net10.0/ReconcileLab.Worker.dll > /tmp/worker1.log 2>&1 &
+          dotnet src/ReconcileLab.Worker/bin/Debug/net10.0/ReconcileLab.Worker.dll > /tmp/worker2.log 2>&1 &
+          trap 'cat /tmp/api.log /tmp/provider.log /tmp/worker1.log /tmp/worker2.log' EXIT
+          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:5080/health && curl -fsS http://127.0.0.1:5081/health && break; sleep 1; done
+          RECONCILE_INTEGRATION=1 dotnet test --no-build --filter Category=Integration
+  compose-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build and start the actual delivery containers
+        run: docker compose up -d --build
+      - name: Verify health and lost-response reconciliation
+        shell: bash
+        run: |
+          curl --retry 60 --retry-delay 2 --retry-connrefused --retry-all-errors -fsS http://127.0.0.1:5080/health
+          curl --retry 60 --retry-delay 2 --retry-connrefused --retry-all-errors -fsS http://127.0.0.1:5081/health
+          created=$(curl -fsS http://127.0.0.1:5080/api/operations -H 'Content-Type: application/json' -H 'X-Demo-Actor: docker-smoke' -H 'Idempotency-Key: docker-smoke-001' -d '{"amountMinor":12500,"currency":"GTQ","reference":"compose-smoke","scenario":"accept_then_timeout"}')
+          id=$(printf '%s' "$created" | python3 -c 'import json,sys; print(json.load(sys.stdin)["operationId"])')
+          for attempt in $(seq 1 120); do
+            state=$(curl -fsS "http://127.0.0.1:5080/api/operations/$id" -H 'X-Demo-Actor: docker-smoke' | python3 -c 'import json,sys; print(json.load(sys.stdin)["operation"]["state"])')
+            if [ "$state" = accepted ]; then break; fi
+            sleep 1
+          done
+          test "$state" = accepted
+          curl -fsS "http://127.0.0.1:5081/provider/operations/$id" | python3 -c 'import json,sys; record=json.load(sys.stdin); assert record["effectCount"]==1; assert record["submitCount"]==1'
+          curl -fsS http://127.0.0.1:5080/ | grep -q 'ReconcileLab'
+      - name: Container logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Remove owned demo containers and volumes
+        if: always()
+        run: docker compose down -v
